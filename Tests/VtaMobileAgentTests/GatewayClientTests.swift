@@ -34,7 +34,8 @@ final class GatewayClientTests: XCTestCase {
     func testDefaultSessionRefusesRedirect() async {
         let client = GatewayClient(
             baseURL: gateway,
-            session: GatewayClient.makeSession(configuration: stubConfiguration()))
+            session: GatewayClient.makeSession(configuration: stubConfiguration()),
+            resolver: StubResolver.publicAddress)
         await assertRedirectRefused(client)
     }
 
@@ -42,7 +43,8 @@ final class GatewayClientTests: XCTestCase {
     /// them back on.
     func testInjectedStockSessionStillRefusesRedirect() async {
         let client = GatewayClient(
-            baseURL: gateway, session: URLSession(configuration: stubConfiguration(.ephemeral)))
+            baseURL: gateway, session: URLSession(configuration: stubConfiguration(.ephemeral)),
+            resolver: StubResolver.publicAddress)
         await assertRedirectRefused(client)
     }
 
@@ -62,6 +64,56 @@ final class GatewayClientTests: XCTestCase {
             "exactly one request, to the gateway itself", file: file, line: line)
     }
 
+    /// A gateway name that resolves to a non-public address is refused before
+    /// anything is sent — including when only one of several answers is bad.
+    func testGatewayResolvingToANonPublicAddressIsNotDialled() async {
+        let cases: [[ResolvedAddress]] = [
+            [.v4([127, 0, 0, 1])],
+            [.v4([169, 254, 169, 254])],
+            [.v4([93, 184, 216, 34]), .v4([10, 0, 0, 5])],
+            [.v6([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])],
+            [.v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 1])],
+        ]
+        for addresses in cases {
+            RedirectingURLProtocol.reset()
+            let client = GatewayClient(
+                baseURL: gateway,
+                session: GatewayClient.makeSession(configuration: stubConfiguration()),
+                resolver: StubResolver(addresses: addresses))
+            do {
+                _ = try await client.post(path: "/trust-tasks", body: #"{"token":"x"}"#)
+                XCTFail("\(addresses) must be refused")
+            } catch let refusal as EgressRefusal {
+                guard case .nonPublicAddress(let host, _) = refusal else {
+                    return XCTFail("unexpected refusal \(refusal)")
+                }
+                XCTAssertEqual(host, gateway.host)
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+            XCTAssertEqual(RedirectingURLProtocol.requestedHosts, [], "nothing may be sent")
+        }
+    }
+
+    func testGatewayThatDoesNotResolveIsNotDialled() async {
+        for resolver in [StubResolver(addresses: []), StubResolver(failure: true)] {
+            RedirectingURLProtocol.reset()
+            let client = GatewayClient(
+                baseURL: gateway,
+                session: GatewayClient.makeSession(configuration: stubConfiguration()),
+                resolver: resolver)
+            do {
+                _ = try await client.post(path: "/trust-tasks", body: "{}")
+                XCTFail("must be refused")
+            } catch let refusal as EgressRefusal {
+                XCTAssertEqual(refusal, .unresolvable(host: gateway.host!))
+            } catch {
+                XCTFail("unexpected error: \(error)")
+            }
+            XCTAssertEqual(RedirectingURLProtocol.requestedHosts, [])
+        }
+    }
+
     func testSessionConfigurationIsEphemeralAndBounded() {
         let config = GatewayClient.sessionConfiguration()
         XCTAssertEqual(config.timeoutIntervalForRequest, 15)
@@ -71,6 +123,19 @@ final class GatewayClientTests: XCTestCase {
         XCTAssertNil(config.urlCache)
         XCTAssertNil(config.urlCredentialStorage)
         XCTAssertTrue(GatewayClient.defaultSession.delegate is RefuseRedirects)
+    }
+}
+
+/// A resolver with canned answers, so these tests never touch DNS.
+struct StubResolver: HostResolving {
+    var addresses: [ResolvedAddress] = []
+    var failure = false
+
+    static let publicAddress = StubResolver(addresses: [.v4([93, 184, 216, 34])])
+
+    func resolve(host: String) async throws -> [ResolvedAddress] {
+        if failure { throw URLError(.cannotFindHost) }
+        return addresses
     }
 }
 

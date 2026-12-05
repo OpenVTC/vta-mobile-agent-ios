@@ -225,30 +225,47 @@ struct SettingsTab: View {
 }
 
 /// Live feedback under the push-gateway field: why the URL will be refused, or
-/// a warning when its host is outside the VTA's own domain.
+/// a note that a host outside the VTA's own domain must be advertised in the
+/// VTA's DID document (checked, as a hard rule, when the change is staged).
 struct GatewayURLNote: View {
     let raw: String
     let vtaDid: String
 
     var body: some View {
         if let problem {
+            Label(problem.localizedDescription, systemImage: "xmark.octagon.fill")
+                .font(.caption2)
+                .foregroundStyle(Color.red)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else if notOnVtaDomain {
+            // Not necessarily wrong: the VTA may advertise this host in its DID
+            // document, which is checked when the change is staged. Say so
+            // before the operator gets a refusal.
             Label(
-                problem.localizedDescription,
-                systemImage: problem.isWarning
-                    ? "exclamationmark.triangle.fill" : "xmark.octagon.fill"
+                "Not on the VTA's domain: it must be advertised in the VTA's DID document, "
+                    + "or saving will be refused.",
+                systemImage: "info.circle"
             )
             .font(.caption2)
-            .foregroundStyle(problem.isWarning ? Color.orange : Color.red)
+            .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
+    /// The hard rules that need no network.
     private var problem: GatewayURLError? {
         guard !raw.trimmed.isEmpty else { return nil }
-        if case .failure(let error) = GatewayURLPolicy.validate(raw, vtaDID: vtaDid.trimmed) {
-            return error
-        }
+        if case .failure(let error) = GatewayURLPolicy.validateStructure(raw) { return error }
         return nil
+    }
+
+    /// Bound by domain alone? (Advertised hosts need the DID document.)
+    private var notOnVtaDomain: Bool {
+        guard !raw.trimmed.isEmpty,
+            case .success(let url) = GatewayURLPolicy.validateStructure(raw)
+        else { return false }
+        return GatewayURLPolicy.bindingRefusal(
+            for: url, vtaDID: vtaDid.trimmed, advertisedHosts: []) != nil
     }
 }
 

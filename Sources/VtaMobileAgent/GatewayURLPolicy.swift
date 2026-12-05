@@ -4,8 +4,7 @@ import Foundation
     import Darwin
 #endif
 
-/// Why a push-gateway URL was refused — or, for ``hostNotBoundToVta(_:)`` only,
-/// why it deserves a warning before it is saved.
+/// Why a push-gateway URL was refused. Every case is a refusal.
 public enum GatewayURLError: Error, Equatable {
     /// Not parseable, no host, or a host with characters outside ASCII letters,
     /// digits, `-` and `.`.
@@ -19,18 +18,12 @@ public enum GatewayURLError: Error, Equatable {
     case ipLiteral
     /// A single-label host or a name under a local-only suffix.
     case localName
-    /// Structurally acceptable, but the host is not under the paired VTA's
-    /// `did:web` / `did:webvh` domain (or a `did:scid`'s `src` host), or the
-    /// VTA is a `did:scid` that names no host. Advisory: surface it, don't
-    /// hide it.
+    /// Structurally acceptable, but the host is neither advertised by a
+    /// service in the VTA's DID document nor under the VTA's `did:web` /
+    /// `did:webvh` domain (or a `did:scid`'s `src` host). A refusal: the
+    /// pairing code is unsigned, so a gateway the VTA itself does not vouch
+    /// for in one of those two ways is one an attacker could have chosen.
     case hostNotBoundToVta(String)
-
-    /// Only the domain-binding result is a warning; every other case refuses
-    /// the URL outright.
-    public var isWarning: Bool {
-        if case .hostNotBoundToVta = self { return true }
-        return false
-    }
 }
 
 extension GatewayURLError: LocalizedError {
@@ -51,7 +44,8 @@ extension GatewayURLError: LocalizedError {
         case .localName:
             return "The push gateway must have a public DNS name, not a local or single-label one."
         case .hostNotBoundToVta(let host):
-            return "\(host) is not under the paired VTA's domain."
+            return "The push gateway \(host) is neither on the VTA's domain nor advertised in "
+                + "the VTA's DID document, so it was refused."
         }
     }
 }
@@ -60,18 +54,23 @@ extension GatewayURLError: LocalizedError {
 /// token to it. Pure and deterministic, so the same function runs when a URL is
 /// written (pairing review, Settings save) and again when it is used.
 ///
-/// What this can enforce: https only, no userinfo, default port, no query or
+/// What this enforces: https only, no userinfo, default port, no query or
 /// fragment, a DNS host that is not an IP literal in any spelling and not a
-/// local-only name. What it cannot: DNS rebinding (URLSession exposes no
-/// resolver hook), or telling a legitimate public gateway from any other public
-/// host — the domain binding below is a hint for the operator, not proof.
+/// local-only name, and a host the VTA vouches for — on its domain, or named
+/// by a service endpoint in its DID document. What it cannot: tell where a
+/// name points. That is checked by resolving the host just before each
+/// request (``EgressAddressPolicy``, used by ``GatewayClient``), which leaves
+/// only the resolve-then-connect gap described there.
 public enum GatewayURLPolicy {
-    /// Structural validation followed by the domain binding. A binding miss is
-    /// returned as `.failure(.hostNotBoundToVta)`; callers that treat it as a
-    /// warning use ``validateStructure(_:)`` and ``bindingWarning(for:vtaDID:)``.
-    public static func validate(_ raw: String, vtaDID: String?) -> Result<URL, GatewayURLError> {
+    /// Structural validation followed by the binding to the VTA. Both are hard
+    /// rules. `advertisedHosts` are the hosts of the https service endpoints
+    /// in the VTA's DID document (``advertisedHosts(inDIDDocument:)``).
+    public static func validate(
+        _ raw: String, vtaDID: String?, advertisedHosts: Set<String> = []
+    ) -> Result<URL, GatewayURLError> {
         validateStructure(raw).flatMap { url in
-            bindingWarning(for: url, vtaDID: vtaDID).map { .failure($0) } ?? .success(url)
+            bindingRefusal(for: url, vtaDID: vtaDID, advertisedHosts: advertisedHosts)
+                .map { .failure($0) } ?? .success(url)
         }
     }
 
@@ -103,21 +102,70 @@ public enum GatewayURLPolicy {
         }
     }
 
-    /// `.hostNotBoundToVta` when `vtaDID` is a `did:web` / `did:webvh` (or a
-    /// `did:scid` with `?src=`) and the URL's host is neither under that domain
-    /// nor under its parent; `nil` when bound, or when the DID's method names no
-    /// web domain at all (e.g. `did:key`). A `did:scid` always resolves through
-    /// a host, so one given without its `?src=` is warned about rather than
-    /// passed: there is no host to check the gateway against.
-    public static func bindingWarning(for url: URL, vtaDID: String?) -> GatewayURLError? {
-        guard let vtaDID, let host = url.host?.lowercased(), !host.isEmpty else { return nil }
-        guard let domain = webDomain(ofDID: vtaDID) else {
-            let trimmed = vtaDID.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.hasPrefix("did:scid:") ? .hostNotBoundToVta(host) : nil
+    /// `.hostNotBoundToVta` unless the URL's host is advertised by the VTA's
+    /// DID document (`advertisedHosts`) or falls under the VTA's web domain
+    /// (`vtaDID`'s `did:web` / `did:webvh` domain or a `did:scid`'s `src`
+    /// host, or that domain's parent — see ``bindingBase(for:)``); `nil` when
+    /// bound. A VTA whose DID names no web domain (a `did:key`, a `did:scid`
+    /// without `?src=`) binds only advertised hosts, and with no VTA at all
+    /// nothing is bound: fail closed.
+    public static func bindingRefusal(
+        for url: URL, vtaDID: String?, advertisedHosts: Set<String>
+    ) -> GatewayURLError? {
+        guard var host = url.host?.lowercased(), !host.isEmpty else { return .malformed }
+        if host.hasSuffix(".") { host.removeLast() }
+        if advertisedHosts.contains(host) { return nil }
+        if let vtaDID, let domain = webDomain(ofDID: vtaDID) {
+            let base = bindingBase(for: domain)
+            if host == base || host.hasSuffix("." + base) { return nil }
         }
-        let base = bindingBase(for: domain)
-        if host == base || host.hasSuffix("." + base) { return nil }
         return .hostNotBoundToVta(host)
+    }
+
+    /// Whether `url`'s host is advertised by the VTA's DID document, as
+    /// opposed to bound by domain — for display.
+    public static func isAdvertised(_ url: URL, advertisedHosts: Set<String>) -> Bool {
+        guard var host = url.host?.lowercased() else { return false }
+        if host.hasSuffix(".") { host.removeLast() }
+        return advertisedHosts.contains(host)
+    }
+
+    /// The hosts of every `https` service endpoint in a DID document (JSON):
+    /// `service[].serviceEndpoint` as a URL string, an object with a `uri`, or
+    /// an array of either. Each host must itself pass the gateway host rules
+    /// (no IP literal, no local name) to count. Malformed input yields an
+    /// empty set, which binds nothing.
+    public static func advertisedHosts(inDIDDocument json: String) -> Set<String> {
+        guard let data = json.data(using: .utf8),
+            let doc = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return [] }
+        let services: [Any]
+        if let list = doc["service"] as? [Any] {
+            services = list
+        } else if let one = doc["service"] as? [String: Any] {
+            services = [one]
+        } else {
+            return []
+        }
+        var hosts = Set<String>()
+        func collect(_ endpoint: Any?) {
+            switch endpoint {
+            case let s as String:
+                if case .success(let url) = validateStructure(s), let h = url.host {
+                    hosts.insert(h)
+                }
+            case let o as [String: Any]:
+                collect(o["uri"])
+            case let a as [Any]:
+                a.prefix(32).forEach { collect($0) }
+            default:
+                break
+            }
+        }
+        for service in services.prefix(64) {
+            collect((service as? [String: Any])?["serviceEndpoint"])
+        }
+        return hosts
     }
 
     /// The web domain a `did:web` / `did:webvh` resolves against, or the host

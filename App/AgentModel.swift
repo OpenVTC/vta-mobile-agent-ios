@@ -100,6 +100,12 @@ final class AgentModel: ObservableObject {
     /// The task-consent ask currently shown for review (the oldest outstanding).
     var frontConsent: PendingConsent? { pendingConsents.first }
 
+    /// Outstanding requests to replace a browser's approval key, where this
+    /// phone is that browser's `remoteApprover`. Kept apart from
+    /// `pendingConsents` so they get their own, explicit sheet and can never
+    /// be answered by the generic task-consent path. Deduped by digest.
+    @Published var pendingKeyChanges: [PendingKeyChange] = []
+
     // Activity history (newest first) for the History tab.
     @Published var events: [AgentEvent] = []
 
@@ -242,8 +248,14 @@ final class AgentModel: ObservableObject {
             pairingError = "Couldn't resolve \(did): \(error.localizedDescription)"
             return
         }
+        // The service hosts the VTA's DID document advertises: a push gateway
+        // must be one of them or sit on the VTA's domain. Only needed when the
+        // code carries a gateway; a failed fetch binds nothing (fail closed).
+        let advertised =
+            (p.gatewayURL?.trimmed.isEmpty ?? true) ? [] : await Self.advertisedHosts(ofVta: did)
         switch PairingPolicy.review(
-            p, resolvedMediator: resolvedMediator, currentVtaDID: trimmedDid)
+            p, resolvedMediator: resolvedMediator, advertisedHosts: advertised,
+            currentVtaDID: trimmedDid)
         {
         case .success(let review):
             pendingPairing = review
@@ -281,6 +293,7 @@ final class AgentModel: ObservableObject {
         await tearDownConnection()
         pendingApprovals.removeAll()
         pendingConsents.removeAll()
+        pendingKeyChanges.removeAll()
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         pushEnabled = false
         pushStatus = nil
@@ -295,6 +308,13 @@ final class AgentModel: ObservableObject {
         status = "Paired — connecting…"
         autoConnectEnabled = true
         await connect()
+    }
+
+    /// The https service hosts advertised in `did`'s DID document; empty if it
+    /// can't be resolved.
+    static func advertisedHosts(ofVta did: String) async -> Set<String> {
+        guard let doc = try? await resolveDid(did: did) else { return [] }
+        return GatewayURLPolicy.advertisedHosts(inDIDDocument: doc)
     }
 
     /// The operator declined the pairing on the sheet. Nothing was changed.
@@ -618,6 +638,12 @@ final class AgentModel: ObservableObject {
             // enrolled allowlist before returning anything showable.
             let request = try await VtaMobileAgent.inspectTaskConsent(
                 request: doc, trustedIssuers: Self.trustedIssuers(vtaDid: did))
+            // A UV key change takes its own path, before anything is queued
+            // here: it must never be answerable from the generic sheet.
+            if VtaMobileAgent.isUvKeyChangeShaped(request) {
+                handleIncomingKeyChange(doc: doc, request: request)
+                return
+            }
             // Dedupe by payloadDigest so a re-drain doesn't double-add.
             if !pendingConsents.contains(where: { $0.request.payloadDigest == request.payloadDigest })
             {
@@ -632,6 +658,100 @@ final class AgentModel: ObservableObject {
         } catch {
             stepUpStatus = "❌ Task-consent parse failed — \(error.localizedDescription)"
         }
+    }
+
+    // MARK: UV key change (this phone as a browser's remote approver)
+
+    static let replaceKeyReasonFallback = "Confirm it's you to replace an approval key"
+
+    /// Queue a verified key-change request for its own confirmation sheet.
+    /// Never approved here — not even with "Auto-approve sign-ins" on
+    /// (`UvKeyChange.decide` always queues). A request that does not check
+    /// out (wrong approver, digest not bound to the key it shows, malformed)
+    /// is dropped without prompting.
+    private func handleIncomingKeyChange(doc: String, request: TaskConsentRequest) {
+        guard let identity else {
+            log("Dropped a key-change request: no holder identity loaded.")
+            return
+        }
+        switch VtaMobileAgent.reviewUvKeyChange(request, approverDid: identity.didKey) {
+        case .failure(let rejection):
+            log("Dropped a key-change request: \(rejection.localizedDescription)")
+            recordEvent(
+                .error, "Key-change request refused", rejection.localizedDescription,
+                did: request.issuer)
+        case .success(let review):
+            let decision = UvKeyChange.decide(
+                appActive: UIApplication.shared.applicationState == .active,
+                autoApproveSignIns: autoApproveSignIns)
+            guard decision == .queueForReview else { return }  // unreachable by construction
+            if !pendingKeyChanges.contains(where: { $0.review.digest == review.digest }) {
+                pendingKeyChanges.append(
+                    PendingKeyChange(rawDoc: doc, review: review, issuer: request.issuer))
+            }
+            stepUpStatus = "🔔 Approval key change requested for \(review.deviceLabel)"
+            notifyPendingKeyChange(review)
+        }
+    }
+
+    /// Approve (device owner required, through ``ApprovalGate``) or decline
+    /// (signed refusal, no check) a queued key change. A refused or cancelled
+    /// confirmation leaves it queued.
+    func resolveKeyChange(
+        _ pending: PendingKeyChange, approve: Bool, reason: String = "Declined by the operator"
+    ) async {
+        guard let identity, let transport, !trimmedDid.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        let summary = "Replace the approval key for \(pending.review.deviceLabel)"
+        do {
+            if approve {
+                let outcome = try await approvalGate.submit(
+                    approving: true, reason: pending.review.authReason
+                ) {
+                    try await VtaMobileAgent.approveUvKeyChange(
+                        request: pending.rawDoc, shown: pending.review, transport: transport,
+                        vtaDid: trimmedDid, identity: identity, trustedIssuers: trustedIssuers)
+                }
+                stepUpStatus = "✅ Approved — \(summary) (\(outcome.status))"
+                recordEvent(.approval, "Approved key change", summary, did: pending.issuer)
+            } else {
+                _ = try await approvalGate.submit(
+                    approving: false, reason: Self.replaceKeyReasonFallback
+                ) {
+                    try await VtaMobileAgent.denyUvKeyChange(
+                        request: pending.rawDoc, shown: pending.review, reason: reason,
+                        transport: transport, vtaDid: trimmedDid, identity: identity,
+                        trustedIssuers: trustedIssuers)
+                }
+                stepUpStatus = "🚫 Declined — \(summary)"
+                recordEvent(.error, "Declined key change", summary, did: pending.issuer)
+            }
+            pendingKeyChanges.removeAll { $0.review.digest == pending.review.digest }
+            UNUserNotificationCenter.current().removeDeliveredNotifications(
+                withIdentifiers: ["pending-keychange-\(pending.review.digest)"])
+        } catch let error as ApprovalGateError {
+            stepUpStatus = "🚫 \(error.localizedDescription)"
+            recordEvent(.error, "Key change not authorized", summary, did: pending.issuer)
+        } catch {
+            stepUpStatus =
+                "❌ \(approve ? "Approve" : "Decline") failed — \(error.localizedDescription)"
+        }
+    }
+
+    /// Notification for a pending key change. Deliberately no inline Approve
+    /// action: it opens the app on the confirmation sheet.
+    func notifyPendingKeyChange(_ review: UvKeyChangeReview) {
+        let content = UNMutableNotificationContent()
+        content.title = "Replace an approval key?"
+        content.body =
+            "\(review.deviceLabel) wants to stop using this phone to approve its sign-ins. "
+            + "Open the app to review."
+        content.interruptionLevel = .timeSensitive
+        content.sound = .default
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(
+                identifier: "pending-keychange-\(review.digest)", content: content, trigger: nil))
     }
 
     /// Resolve a queued task-consent (by `payloadDigest`, else the front one).
@@ -905,20 +1025,22 @@ final class AgentModel: ObservableObject {
             pushStatus = "Set the push gateway URL in Settings before enabling push."
             return
         }
-        // Use-time check: the same hard rules as when the URL was saved, in case
-        // it predates them. The domain binding is only a warning, already shown
-        // when the URL was saved, so here it is logged rather than enforced.
+        // Use-time check: every rule applied when the URL was saved, the binding
+        // to the VTA included, against the VTA's DID document as it is now — a
+        // URL saved before the binding became a hard rule, or one the VTA has
+        // since stopped advertising, is refused here. The host is then resolved
+        // and checked for non-public addresses inside GatewayClient.
+        let advertised = await Self.advertisedHosts(ofVta: trimmedDid)
         let gatewayURL: URL
-        switch GatewayURLPolicy.validateStructure(gatewayUrl) {
+        switch GatewayURLPolicy.validate(
+            gatewayUrl, vtaDID: trimmedDid, advertisedHosts: advertised)
+        {
         case .success(let url):
             gatewayURL = url
         case .failure(let refusal):
             pushStatus = "❌ Push gateway URL refused — \(refusal.localizedDescription)"
             recordEvent(.error, "Push gateway URL refused", refusal.localizedDescription)
             return
-        }
-        if let warning = GatewayURLPolicy.bindingWarning(for: gatewayURL, vtaDID: trimmedDid) {
-            log("Push gateway: \(warning.localizedDescription)")
         }
         let mediator = mediatorDid.trimmed
         do {
@@ -1081,6 +1203,17 @@ struct PendingConsent: Identifiable {
             ?? request.consequences.first
             ?? "Execute \(request.taskType)"
     }
+}
+
+/// One outstanding request to replace a browser's approval key.
+struct PendingKeyChange: Identifiable {
+    var id: String { review.digest }
+    /// The raw `task-consent/request` — re-verified and re-checked against
+    /// `review` before anything is signed.
+    let rawDoc: String
+    let review: UvKeyChangeReview
+    /// The proven signer of the request (the paired VTA).
+    let issuer: String
 }
 
 /// A user-facing activity entry for the History tab.

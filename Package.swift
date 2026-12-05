@@ -49,6 +49,9 @@ let package = Package(
         .target(name: "VtaMobileAgent", dependencies: ["VtaMobileCore"]),
         // Smoke test exercising the FFI bridge end-to-end (run on an iOS Simulator).
         .testTarget(
-            name: "VtaMobileAgentTests", dependencies: ["VtaMobileAgent", "VtaMobileCore"]),
+            name: "VtaMobileAgentTests", dependencies: ["VtaMobileAgent", "VtaMobileCore"],
+            // Read by path (#filePath), not bundled: a byte-identical copy of the
+            // affinidi-net-guard egress conformance vectors.
+            exclude: ["Fixtures"]),
     ]
 )

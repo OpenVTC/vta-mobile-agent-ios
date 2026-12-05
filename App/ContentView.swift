@@ -39,6 +39,10 @@ struct ContentView: View {
         .sheet(item: Binding(get: { model.pendingConsents.first }, set: { _ in })) { pending in
             TaskConsentSheet(pending: pending, model: model, remaining: model.pendingConsents.count)
         }
+        .sheet(item: Binding(get: { model.pendingKeyChanges.first }, set: { _ in })) { pending in
+            UvKeyChangeSheet(
+                pending: pending, model: model, remaining: model.pendingKeyChanges.count)
+        }
         .preferredColorScheme(themeManager.theme.preferredColorScheme)
         .onAppear {
             LogStore.shared.start()

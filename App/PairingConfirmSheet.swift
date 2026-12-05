@@ -5,10 +5,13 @@ import VtaMobileAgent
 /// applying it. Nothing is saved and nothing connects until the operator taps
 /// Pair. Presented for `AgentModel.pendingPairing`.
 ///
-/// Shows the identity being trusted — the VTA DID, its verified name and
-/// domain — alongside what came with it: the mediator from the VTA's DID
-/// document, the push gateway host and the tenant the code states. Replacing
-/// a different VTA gets a red banner and device-owner authentication.
+/// The pairing code is unsigned, so the one thing the operator is really
+/// deciding is *which VTA* to trust. That identity — the VTA's domain in large
+/// type, then its DID in full and its verified name — leads the sheet, ahead
+/// of everything that came with it: the mediator from the VTA's DID document,
+/// the push gateway host (already refused unless the VTA vouches for it) and
+/// the tenant the code states. Replacing a different VTA gets a red banner and
+/// device-owner authentication.
 struct PairingConfirmSheet: View {
     let review: PairingReview
     @ObservedObject var model: AgentModel
@@ -21,15 +24,7 @@ struct PairingConfirmSheet: View {
                         replaceBanner(old)
                     }
 
-                    section("VTA") {
-                        DidLabel(did: review.vtaDID, caption: "the VTA this phone will approve for")
-                        MonoCopyRow(value: review.vtaDID, lineLimit: 4)
-                        field("Domain", review.vtaDomain ?? "none (not a did:web, did:webvh, or did:scid with ?src=)")
-                        if review.vtaDID.hasPrefix("did:web:") {
-                            warning(
-                                "A did:web identity is only as trustworthy as its domain's DNS and TLS.")
-                        }
-                    }
+                    vtaIdentity
 
                     section("Mediator") {
                         DidLabel(did: review.mediatorDID, caption: "from the VTA's DID document")
@@ -38,11 +33,12 @@ struct PairingConfirmSheet: View {
                     section("Push gateway") {
                         if let url = review.gatewayURL {
                             field("Host", url.host ?? url.absoluteString)
-                            if let gatewayWarning = review.gatewayWarning {
-                                warning(
-                                    "\(gatewayWarning.localizedDescription) Only continue if you "
-                                        + "expect this host to receive this phone's push token.")
-                            }
+                            Text(
+                                review.gatewayAdvertised
+                                    ? "advertised in the VTA's DID document"
+                                    : "on the VTA's domain"
+                            )
+                            .font(.caption2).foregroundStyle(.secondary)
                         } else {
                             Text("None").font(.footnote).foregroundStyle(.secondary)
                         }
@@ -59,8 +55,10 @@ struct PairingConfirmSheet: View {
                     }
 
                     Text(
-                        "Check these against your operator console before pairing. "
-                            + "Once paired, this phone approves requests signed by this VTA."
+                        "Pairing codes are not signed. Only pair if the VTA domain and DID above "
+                            + "are the ones your operator gave you — check them against your "
+                            + "operator console. Once paired, this phone approves requests "
+                            + "signed by this VTA."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -93,6 +91,44 @@ struct PairingConfirmSheet: View {
             .navigationTitle(review.replacesDifferentVta ? "Replace VTA?" : "Pair with this VTA?")
             .navigationBarTitleDisplayMode(.inline)
         }
+    }
+
+    /// The identity being trusted, made hard to miss: the domain an attacker
+    /// would have to imitate in large type, then the full DID (copyable, so it
+    /// can be compared character for character) and its name as resolved.
+    private var vtaIdentity: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("You are about to trust this VTA", systemImage: "checkmark.shield")
+                .font(.subheadline.weight(.semibold))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Domain").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                if let domain = review.vtaDomain {
+                    Text(domain)
+                        .font(.title2.weight(.bold).monospaced())
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.6)
+                        .textSelection(.enabled)
+                } else {
+                    Text("None — this DID names no web domain")
+                        .font(.headline)
+                        .foregroundStyle(.orange)
+                }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("DID").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                MonoCopyRow(value: review.vtaDID, lineLimit: 6)
+            }
+            DidLabel(did: review.vtaDID, caption: "the VTA this phone will approve for")
+            if review.vtaDID.hasPrefix("did:web:") {
+                warning(
+                    "A did:web identity is only as trustworthy as its domain's DNS and TLS.")
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.accentColor.opacity(0.10)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 1.5))
     }
 
     private func replaceBanner(_ old: String) -> some View {
