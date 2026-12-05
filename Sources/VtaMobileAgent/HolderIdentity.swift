@@ -45,7 +45,9 @@ public final class HolderIdentity: Signer {
     /// proof `verificationMethod`; enroll it in the VTA's ACL to authorize it.
     public let didKey: String
 
-    private init(privateKey: Curve25519.Signing.PrivateKey) {
+    /// Internal so tests can build an identity from a fixed key; the app only
+    /// ever goes through ``loadOrCreate(account:)``.
+    init(privateKey: Curve25519.Signing.PrivateKey) {
         self.privateKey = privateKey
         self.didKey = HolderIdentity.deriveDidKey(privateKey.publicKey)
     }

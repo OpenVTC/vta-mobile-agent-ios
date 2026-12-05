@@ -9,23 +9,41 @@ final class PairingPolicyTests: XCTestCase {
     private let unexpectedQR =
         "cierge-pair://v1?did=did:web:attacker-vta&mediator=did:web:attacker-mediator&gateway=https://attacker.example/"
 
-    /// Any well-formed code still parses — parsing is not trust. What it yields
-    /// is a review naming every identity involved, flagged as replacing the
-    /// currently paired VTA.
+    /// Any well-formed code still parses — parsing is not trust. A code for
+    /// another VTA whose gateway that VTA does not vouch for is refused outright
+    /// (it used to be a warning the operator could tap through).
+    func testGatewayNotBoundToTheVtaRefusesThePairing() throws {
+        let payload = try XCTUnwrap(PairingPayload.parse(unexpectedQR))
+        XCTAssertEqual(
+            PairingPolicy.review(
+                payload, resolvedMediator: "did:web:attacker-mediator",
+                currentVtaDID: "did:webvh:legit"),
+            .failure(.gateway(.hostNotBoundToVta("attacker.example"))))
+        // Advertising some other host does not help.
+        XCTAssertEqual(
+            PairingPolicy.review(
+                payload, resolvedMediator: "did:web:attacker-mediator",
+                advertisedHosts: ["push.attacker-vta"], currentVtaDID: nil),
+            .failure(.gateway(.hostNotBoundToVta("attacker.example"))))
+    }
+
+    /// The same code, when the VTA it names does advertise the gateway, becomes
+    /// a review naming every identity involved, flagged as replacing the
+    /// currently paired VTA — the operator still has to recognise that VTA.
     func testCodeForAnotherVtaBecomesAReviewThatReplacesTheCurrentOne() throws {
         let payload = try XCTUnwrap(PairingPayload.parse(unexpectedQR))
         let review = try PairingPolicy.review(
             payload, resolvedMediator: "did:web:attacker-mediator",
-            currentVtaDID: "did:webvh:legit"
+            advertisedHosts: ["attacker.example"], currentVtaDID: "did:webvh:legit"
         ).get()
 
         XCTAssertEqual(review.replacingVtaDID, "did:webvh:legit")
         XCTAssertTrue(review.replacesDifferentVta)
         XCTAssertEqual(review.vtaDID, "did:web:attacker-vta")
+        XCTAssertEqual(review.vtaDomain, "attacker-vta")
         XCTAssertEqual(review.mediatorDID, "did:web:attacker-mediator")
         XCTAssertEqual(review.gatewayURL, URL(string: "https://attacker.example/"))
-        // The gateway is not under the VTA's domain, so the sheet warns.
-        XCTAssertEqual(review.gatewayWarning, .hostNotBoundToVta("attacker.example"))
+        XCTAssertTrue(review.gatewayAdvertised)
     }
 
     /// The code's mediator is a cross-check only.
@@ -64,7 +82,7 @@ final class PairingPolicyTests: XCTestCase {
         ).get()
         XCTAssertEqual(review.mediatorDID, "did:web:mediator.example.com")
         XCTAssertNil(review.gatewayURL)
-        XCTAssertNil(review.gatewayWarning)
+        XCTAssertFalse(review.gatewayAdvertised)
         XCTAssertNil(review.replacingVtaDID)
         XCTAssertFalse(review.replacesDifferentVta)
         XCTAssertEqual(review.vtaDomain, "example.com")
@@ -85,7 +103,7 @@ final class PairingPolicyTests: XCTestCase {
             .failure(.gateway(.ipLiteral)))
     }
 
-    func testGatewayUnderTheVtaDomainHasNoWarning() throws {
+    func testGatewayUnderTheVtaDomainIsAccepted() throws {
         let payload = PairingPayload(
             vtaDID: "did:webvh:QmSCID:vta.example.com", gatewayURL: "https://push.example.com",
             tenant: "acme")
@@ -93,7 +111,7 @@ final class PairingPolicyTests: XCTestCase {
             payload, resolvedMediator: "did:web:mediator.example.com", currentVtaDID: nil
         ).get()
         XCTAssertEqual(review.gatewayURL, URL(string: "https://push.example.com"))
-        XCTAssertNil(review.gatewayWarning)
+        XCTAssertFalse(review.gatewayAdvertised)
         XCTAssertEqual(review.tenant, "acme")
     }
 
@@ -154,7 +172,23 @@ final class PairingPolicyTests: XCTestCase {
         XCTAssertEqual(review.vtaDID, "did:scid:vh:1:QmScid?src=vta.example.com/glenn")
         XCTAssertFalse(review.replacesDifferentVta)
         XCTAssertEqual(review.vtaDomain, "vta.example.com")
-        XCTAssertNil(review.gatewayWarning)
+        XCTAssertEqual(review.gatewayURL, URL(string: "https://push.example.com/"))
     }
 
+    /// A bare did:scid (no `?src=`) names no domain, so its gateway must be
+    /// advertised in its DID document.
+    func testABareDidScidVtaNeedsAnAdvertisedGateway() throws {
+        let payload = PairingPayload(
+            vtaDID: "did:scid:vh:1:QmScid", gatewayURL: "https://push.example.com/")
+        XCTAssertEqual(
+            PairingPolicy.review(
+                payload, resolvedMediator: "did:web:m.example.com", currentVtaDID: nil),
+            .failure(.gateway(.hostNotBoundToVta("push.example.com"))))
+        let review = try PairingPolicy.review(
+            payload, resolvedMediator: "did:web:m.example.com",
+            advertisedHosts: ["push.example.com"], currentVtaDID: nil
+        ).get()
+        XCTAssertTrue(review.gatewayAdvertised)
+        XCTAssertNil(review.vtaDomain)
+    }
 }

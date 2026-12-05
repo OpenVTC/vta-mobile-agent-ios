@@ -18,8 +18,9 @@ final class GatewayURLPolicyTests: XCTestCase {
         case .success(let url):
             XCTFail("accepted \(raw) as \(url)", file: file, line: line)
         case .failure(let error):
-            XCTAssertFalse(
-                error.isWarning, "\(raw) must be refused outright, got \(error)",
+            XCTAssertNotEqual(
+                error, .hostNotBoundToVta(URL(string: raw)?.host ?? ""),
+                "\(raw) must be refused by a structural rule, got \(error)",
                 file: file, line: line)
             if let expected {
                 XCTAssertEqual(error, expected, raw, file: file, line: line)
@@ -157,16 +158,62 @@ final class GatewayURLPolicyTests: XCTestCase {
             .success(URL(string: "https://push.example.com/gw/v1")!))
     }
 
-    // MARK: Domain binding (warning)
+    // MARK: Binding to the VTA (hard rule)
 
-    func testHostOutsideTheVtaDomainIsAWarning() {
+    /// A host neither on the VTA's domain nor advertised in its DID document is
+    /// refused — no longer a warning the operator can tap through.
+    func testHostOutsideTheVtaDomainIsRefused() {
         let result = GatewayURLPolicy.validate("https://attacker.example", vtaDID: vtaDID)
         XCTAssertEqual(result, .failure(.hostNotBoundToVta("attacker.example")))
-        if case .failure(let error) = result { XCTAssertTrue(error.isWarning) }
-        // Structurally fine, so a caller can still show it with the warning.
+        XCTAssertEqual(
+            GatewayURLPolicy.validate(
+                "https://attacker.example", vtaDID: vtaDID,
+                advertisedHosts: ["push.other.example", "example.org"]),
+            .failure(.hostNotBoundToVta("attacker.example")))
+        // Structurally fine: the binding alone is what refuses it.
         XCTAssertEqual(
             GatewayURLPolicy.validateStructure("https://attacker.example"),
             .success(URL(string: "https://attacker.example")!))
+    }
+
+    /// A host the VTA's DID document advertises is bound even off its domain.
+    func testHostAdvertisedInTheDidDocumentIsAccepted() {
+        let url = URL(string: "https://gw.pushprovider.net/v1")!
+        XCTAssertEqual(
+            GatewayURLPolicy.validate(
+                "https://GW.PushProvider.net./v1", vtaDID: vtaDID,
+                advertisedHosts: ["gw.pushprovider.net"]),
+            .success(url))
+        XCTAssertTrue(GatewayURLPolicy.isAdvertised(url, advertisedHosts: ["gw.pushprovider.net"]))
+        XCTAssertFalse(GatewayURLPolicy.isAdvertised(url, advertisedHosts: ["pushprovider.net"]))
+        // Exact host only: a parent or a sibling of an advertised host is not.
+        XCTAssertEqual(
+            GatewayURLPolicy.validate(
+                "https://evil.pushprovider.net", vtaDID: vtaDID,
+                advertisedHosts: ["gw.pushprovider.net"]),
+            .failure(.hostNotBoundToVta("evil.pushprovider.net")))
+    }
+
+    func testAdvertisedHostsAreReadFromEveryEndpointShape() {
+        let doc = #"""
+            {"id":"did:webvh:Qm:example.com","service":[
+              {"id":"#vta-didcomm","type":"DIDCommMessaging","serviceEndpoint":{"uri":"did:web:mediator.example.com"}},
+              {"id":"#rest","type":"VTARest","serviceEndpoint":"https://API.Example.com/v1"},
+              {"id":"#gw","type":"PushGateway","serviceEndpoint":[{"uri":"https://gw.pushprovider.net"},"https://gw2.pushprovider.net/x"]},
+              {"id":"#http","type":"X","serviceEndpoint":"http://plain.example.net"},
+              {"id":"#ip","type":"X","serviceEndpoint":"https://10.0.0.5/"},
+              {"id":"#local","type":"X","serviceEndpoint":"https://gw.internal/"},
+              {"id":"#port","type":"X","serviceEndpoint":"https://odd.example.net:8443/"}
+            ]}
+            """#
+        XCTAssertEqual(
+            GatewayURLPolicy.advertisedHosts(inDIDDocument: doc),
+            ["api.example.com", "gw.pushprovider.net", "gw2.pushprovider.net"])
+        let single = ##"{"service":{"id":"#a","serviceEndpoint":"https://one.example.net"}}"##
+        XCTAssertEqual(GatewayURLPolicy.advertisedHosts(inDIDDocument: single), ["one.example.net"])
+        XCTAssertEqual(GatewayURLPolicy.advertisedHosts(inDIDDocument: "not json"), [])
+        XCTAssertEqual(GatewayURLPolicy.advertisedHosts(inDIDDocument: #"{"id":"x"}"#), [])
+        XCTAssertEqual(GatewayURLPolicy.advertisedHosts(inDIDDocument: "[]"), [])
     }
 
     func testLookalikeSuffixIsNotBound() {
@@ -193,14 +240,20 @@ final class GatewayURLPolicyTests: XCTestCase {
             .failure(.hostNotBoundToVta("attacker.co.uk")))
     }
 
-    func testDidWithoutAWebDomainHasNoBinding() {
+    /// A VTA whose DID names no web domain binds only what its DID document
+    /// advertises; with no VTA at all nothing is bound. Both fail closed.
+    func testDidWithoutAWebDomainBindsOnlyAdvertisedHosts() {
+        let didKey = "did:key:z6MkfrQjWzPQrTuVwXyZaBcDeFgH"
+        XCTAssertEqual(
+            GatewayURLPolicy.validate("https://gw.example.net", vtaDID: didKey),
+            .failure(.hostNotBoundToVta("gw.example.net")))
         XCTAssertEqual(
             GatewayURLPolicy.validate(
-                "https://gw.example.net", vtaDID: "did:key:z6MkfrQjWzPQrTuVwXyZaBcDeFgH"),
+                "https://gw.example.net", vtaDID: didKey, advertisedHosts: ["gw.example.net"]),
             .success(URL(string: "https://gw.example.net")!))
         XCTAssertEqual(
             GatewayURLPolicy.validate("https://gw.example.net", vtaDID: nil),
-            .success(URL(string: "https://gw.example.net")!))
+            .failure(.hostNotBoundToVta("gw.example.net")))
     }
 
     func testWebDomainOfDID() {
@@ -243,10 +296,15 @@ final class GatewayURLPolicyTests: XCTestCase {
 
     func testABareDidScidFailsClosed() {
         // A did:scid always resolves through a host; given without ?src= there
-        // is nothing to bind the gateway to, so it is warned about, not passed.
+        // is no domain to bind the gateway to, so only an advertised host passes.
         XCTAssertEqual(
             GatewayURLPolicy.validate("https://gw.example.net", vtaDID: "did:scid:vh:1:QmSCID"),
             .failure(.hostNotBoundToVta("gw.example.net")))
+        XCTAssertEqual(
+            GatewayURLPolicy.validate(
+                "https://gw.example.net", vtaDID: "did:scid:vh:1:QmSCID",
+                advertisedHosts: ["gw.example.net"]),
+            .success(URL(string: "https://gw.example.net")!))
     }
 
     func testDidIdentityIgnoresOnlyADidScidSrc() {

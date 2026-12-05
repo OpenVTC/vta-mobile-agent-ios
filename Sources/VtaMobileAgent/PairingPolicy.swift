@@ -10,12 +10,13 @@ public struct PairingReview: Identifiable, Equatable {
     /// The mediator, taken from the VTA's DID document. A mediator carried by
     /// the pairing code is only ever a cross-check against this.
     public let mediatorDID: String
-    /// The push gateway, if one was supplied. Already passed
-    /// ``GatewayURLPolicy/validateStructure(_:)``.
+    /// The push gateway, if one was supplied. Already passed every rule of
+    /// ``GatewayURLPolicy``, including the binding to this VTA.
     public let gatewayURL: URL?
-    /// ``GatewayURLError/hostNotBoundToVta(_:)`` when the gateway's host is
-    /// outside the VTA's domain — shown as a warning, never dropped.
-    public let gatewayWarning: GatewayURLError?
+    /// Whether the gateway is bound by a service in the VTA's DID document
+    /// (`true`) rather than by sitting on the VTA's domain (`false`). `false`
+    /// when there is no gateway.
+    public let gatewayAdvertised: Bool
     /// The tenant as stated by the pairing code. Unverified, display only.
     public let tenant: String?
     /// The VTA this device is paired with right now, if any.
@@ -46,7 +47,9 @@ public enum PairingRejection: Error, Equatable {
     case noDidcommService
     /// The pairing code named a different mediator from the VTA's DID document.
     case mediatorMismatch(qr: String, didDoc: String)
-    /// The push gateway URL broke a hard rule.
+    /// The push gateway URL broke a rule — including
+    /// ``GatewayURLError/hostNotBoundToVta(_:)``: a gateway neither on the
+    /// VTA's domain nor advertised in its DID document.
     case gateway(GatewayURLError)
 }
 
@@ -67,15 +70,25 @@ extension PairingRejection: LocalizedError {
 
 /// The decision between "a pairing was read" and "show it for confirmation".
 /// Pure: the caller resolves the VTA's DID document first and passes in the
-/// mediator it advertises.
+/// mediator and the service hosts it advertises.
+///
+/// The pairing code itself is unsigned (by design: a VTA self-signature would
+/// not stop an attacker presenting a code for a VTA of their own). So nothing
+/// in it is taken on trust except the VTA DID, which the operator confirms on
+/// the review sheet: the mediator must match the VTA's DID document, and the
+/// push gateway must be one the VTA vouches for — on its domain or advertised
+/// in its DID document — or the pairing is refused.
 public enum PairingPolicy {
     /// - Parameters:
     ///   - payload: what was scanned or typed.
     ///   - resolvedMediator: the mediator DID from the VTA's DID document
     ///     (`#vta-didcomm`), or `nil` if it advertises none.
+    ///   - advertisedHosts: the hosts of the https service endpoints in the
+    ///     VTA's DID document (``GatewayURLPolicy/advertisedHosts(inDIDDocument:)``).
     ///   - currentVtaDID: the VTA this device is paired with now, if any.
     public static func review(
-        _ payload: PairingPayload, resolvedMediator: String?, currentVtaDID: String?
+        _ payload: PairingPayload, resolvedMediator: String?,
+        advertisedHosts: Set<String> = [], currentVtaDID: String?
     ) -> Result<PairingReview, PairingRejection> {
         guard let vtaDID = nonEmpty(payload.vtaDID), isDid(vtaDID) else {
             return .failure(.invalidVtaDID)
@@ -88,14 +101,16 @@ public enum PairingPolicy {
         }
 
         var gatewayURL: URL?
-        var gatewayWarning: GatewayURLError?
+        var gatewayAdvertised = false
         if let raw = nonEmpty(payload.gatewayURL) {
-            switch GatewayURLPolicy.validateStructure(raw) {
+            switch GatewayURLPolicy.validate(raw, vtaDID: vtaDID, advertisedHosts: advertisedHosts)
+            {
             case .failure(let error):
                 return .failure(.gateway(error))
             case .success(let url):
                 gatewayURL = url
-                gatewayWarning = GatewayURLPolicy.bindingWarning(for: url, vtaDID: vtaDID)
+                gatewayAdvertised = GatewayURLPolicy.isAdvertised(
+                    url, advertisedHosts: advertisedHosts)
             }
         }
 
@@ -104,7 +119,7 @@ public enum PairingPolicy {
                 vtaDID: vtaDID,
                 mediatorDID: mediatorDID,
                 gatewayURL: gatewayURL,
-                gatewayWarning: gatewayWarning,
+                gatewayAdvertised: gatewayAdvertised,
                 tenant: nonEmpty(payload.tenant),
                 replacingVtaDID: nonEmpty(currentVtaDID)))
     }
