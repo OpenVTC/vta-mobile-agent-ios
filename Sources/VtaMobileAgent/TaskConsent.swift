@@ -130,7 +130,7 @@ extension VtaMobileAgent {
                     after: $0.after)
             },
             requester: request.requester,
-            deviceName: request.subject,
+            subject: request.subject,
             challenge: request.challenge,
             payloadDigest: request.payloadDigest,
             matchCode: request.matchCode,

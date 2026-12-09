@@ -4,8 +4,9 @@ import VtaMobileAgent
 /// The confirmation for **replacing a browser's approval key** when this phone
 /// is that browser's remote approver. Distinct from the task-consent sheet on
 /// purpose: approving moves the browser's second factor away from this phone,
-/// so the sheet says exactly that, names the device and the key that would
-/// take over (read from the enrolment itself, not from VTA prose), shows the
+/// so the sheet says exactly that, names the device by its DID and the key
+/// that would take over (read from the enrolment itself, not from VTA prose),
+/// shows a name the browser gave itself only labelled as such, shows the
 /// match code, and only signs after Face ID, Touch ID or the passcode. Never
 /// auto-approved. Presented for the front of `AgentModel.pendingKeyChanges`.
 struct UvKeyChangeSheet: View {
@@ -51,6 +52,32 @@ struct UvKeyChangeSheet: View {
 
                     section("Device") {
                         DidLabel(did: review.deviceDid, caption: "the device whose key changes")
+                    }
+
+                    if let name = review.selfReportedName {
+                        // A browser names itself; the VTA never checked it.
+                        section(UvKeyChangeReview.selfReportedNameLabel) {
+                            Text("\u{201C}\(name)\u{201D}").font(.callout)
+                        }
+                    }
+
+                    if let summary = review.displayedVtaSummary {
+                        section("Your VTA says") {
+                            Text(summary)
+                                .font(.callout)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if review.digestVersion == .legacyV1 {
+                        Label(
+                            "Your VTA is out of date: this approval is not tied to this one "
+                                + "device. Update your VTA.",
+                            systemImage: "exclamationmark.shield"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
 
                     section("New approval key") {
